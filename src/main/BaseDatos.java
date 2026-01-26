@@ -7,6 +7,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 
+import auth.Login;
+import auth.Signin;
+import utils.Parser;
+
 // =================== BBDD (SQLite) ==============================
 public class BaseDatos {
 	
@@ -24,21 +28,25 @@ public class BaseDatos {
         }
         String createUsuarios = "CREATE TABLE IF NOT EXISTS usuarios (" +
                 "username TEXT PRIMARY KEY," +
-                "password_hash TEXT NOT NULL," +
-                "salt TEXT NOT NULL" +
+                "password_hash TEXT NOT NULL" +
                 ");";
         String createTrans = "CREATE TABLE IF NOT EXISTS transacciones (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                "origen TEXT," +
-                "destino TEXT," +
-                "cantidad TEXT," +
+                "hash TEXT," +
                 "nonce TEXT," +
                 "mac TEXT," +
                 "timestamp DATETIME DEFAULT CURRENT_TIMESTAMP" +
                 ");";
+        
+        String createNonceTable = "CREATE TABLE IF NOT EXISTS nonces (" +
+                "nonce TEXT PRIMARY KEY" +
+                ");";
+
+        
         try (Statement st = conn.createStatement()) {
             st.execute(createUsuarios);
             st.execute(createTrans);
+            st.execute(createNonceTable);
             System.out.println("Base de datos inicializada correctamente.");
         } catch (SQLException e) {
             throw new RuntimeException("Error creando tablas: " + e.getMessage(), e);
@@ -46,11 +54,16 @@ public class BaseDatos {
     }
     
     public static void initDemo() {
-    	init();
+    	reset();
+
+    	Signin user1 = new Signin("prueba1", "prueba");
+    	Signin user2 = new Signin("prueba2", "prueba");
+    	Signin user3 = new Signin("prueba3", "prueba");
     	
-        BaseDatos.userSign("Paco Flores", "paquito33");
-        BaseDatos.userSign("Alberto Chicote", "PesadillaCocina78");
-        BaseDatos.userSign("David Bisbal", "AveMaria45");
+        BaseDatos.userSign(user1.user, user1.hashpassword);
+        BaseDatos.userSign(user2.user, user2.hashpassword);
+        BaseDatos.userSign(user3.user, user3.hashpassword);
+        System.out.println("==============================");
     }
 
     /**
@@ -89,16 +102,14 @@ public class BaseDatos {
             return false;
         }
 
-        // generar salt y hash
-        byte[] salt = utils.Generators.salt(Main.SALT_BYTES);
-        String saltHex = utils.Parser.bytesToHex(salt);
-        String hash = utils.Generators.hashWithSalt(password, salt);
-
-        String insert = "INSERT INTO usuarios(username, password_hash, salt) VALUES(?, ?, ?)";
+        System.out.println("================");
+        System.out.println("Usuario:  " + username);
+        System.out.println("Contraseña:  " + password);
+        
+        String insert = "INSERT INTO usuarios(username, password_hash) VALUES(?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(insert)) {
             ps.setString(1, username);
-            ps.setString(2, hash);
-            ps.setString(3, saltHex);
+            ps.setString(2, password);
             ps.executeUpdate();
             return true;
         } catch (SQLException e) {
@@ -112,17 +123,21 @@ public class BaseDatos {
      */
     public static boolean user(String username, String password) {
         if (conn == null) init();
-        String sql = "SELECT password_hash, salt FROM usuarios WHERE username = ?";
+        String sql = "SELECT password_hash FROM usuarios WHERE username = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, username);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return false;
-                String storedHash = rs.getString("password_hash");
-                String saltHex = rs.getString("salt");
-                byte[] salt = utils.Parser.hexToBytes(saltHex);
-                String computed = utils.Generators.hashWithSalt(password, salt);
+                String storedHash = rs.getString("password_hash");                
+
                 // comparación segura
-                return utils.Parser.equalsHex(storedHash, computed);
+                boolean equals = utils.Parser.equalsHex(storedHash, password);
+                
+                System.out.println(String.format("Credenciales del usuario: \t%s", username));
+                System.out.println(String.format("Comparación de claves base de datos e input: %n%s %n%s", storedHash, password));
+                System.err.println("Son iguales: " + equals);
+                
+                return equals;
             }
         } catch (SQLException e) {
             System.err.println("Error verificando usuario: " + e.getMessage());
@@ -136,15 +151,33 @@ public class BaseDatos {
      * Manejo de credenciales: intenta login. Devuelve true si ok.
      */
     public static boolean userLogin(String user, String passw) {
-        System.out.printf("Intento de login -> user: %s%n", user);
-        boolean ok = user(user, passw);
-        if (ok) {
+        System.out.printf("============Intento de login============%n user: %s%npwd: %s%n", user, passw);
+        boolean res = user(user, passw);
+        
+        if (res) {
             System.out.println("Login ok");
         } else {
-            System.out.println("Las credenciales no son correctas");
+            System.err.println("Las credenciales no son correctas o el usuario no existe");
         }
-        return ok;
+        return res;
     }
+    
+    public static boolean userExist(String user) {
+        if (conn == null) init(); // inicializa la BD si aún no está
+
+        String sql = "SELECT 1 FROM usuarios WHERE username = ? LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, user);
+            try (ResultSet rs = ps.executeQuery()) {
+                // Si rs.next() devuelve true, el usuario existe
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            System.err.println("Error verificando existencia de usuario: " + e.getMessage());
+            return false;
+        }
+    }
+
     
     // =================== TRANSFERENCIAS SEGURAS =====================
     /**
@@ -159,18 +192,86 @@ public class BaseDatos {
     /**
      * Registra una transacción en la BBDD (sin validar cuentas/cantidades).
      */
-    public static void transaccion(String origen, String destino, String cantidad, String nonce, String mac) {
+    public static void transaccion(String message, String nonce, String mac) {
         if (conn == null) init();
-        String insert = "INSERT INTO transacciones(origen, destino, cantidad, nonce, mac) VALUES(?, ?, ?, ?, ?)";
+        String insert = "INSERT INTO transacciones(hash, nonce, mac) VALUES(?, ?, ?)";
         try (PreparedStatement ps = conn.prepareStatement(insert)) {
-            ps.setString(1, origen);
-            ps.setString(2, destino);
-            ps.setString(3, cantidad);
-            ps.setString(4, nonce);
-            ps.setString(5, mac);
+        	ps.setString(1, message);
+        	ps.setString(2, nonce);
+            ps.setString(3, mac);
             ps.executeUpdate();
         } catch (SQLException e) {
             System.err.println("Error al registrar transacción: " + e.getMessage());
         }
     }
+    
+    public static void reset() {
+        try {
+            // Cierra conexión si está abierta
+            if (conn != null && !conn.isClosed()) {
+                conn.close();
+            }
+            
+            // Borra el archivo físico
+            java.io.File file = new java.io.File(DB_FILE);
+            if (file.exists() && file.delete()) {
+                System.out.println("Archivo de base de datos eliminado correctamente.");
+            } else {
+                System.err.println("No se pudo eliminar el archivo o no existía.");
+            }
+
+            // Vuelve a inicializar
+            init();
+            
+        } catch (SQLException e) {
+            System.err.println("Error cerrando conexión: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Verifica si un NONCE ya existe en la tabla nonces.
+     * Devuelve true si existe, false si no.
+     */
+    public static boolean nonceExiste(String nonce) {
+        if (conn == null) init(); // Asegura que la conexión esté abierta
+        
+        String sql = "SELECT 1 FROM nonces WHERE nonce = ? LIMIT 1";
+        
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, nonce);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next(); // true si encontró una fila, false si no
+            }
+        } catch (SQLException e) {
+            System.err.println("Error verificando nonce: " + e.getMessage());
+            return false;
+        }
+    }
+    
+    /**
+     * Inserta un NONCE en la base de datos si no existe.
+     * Devuelve true si fue insertado, false si ya estaba.
+     */
+    public static boolean registrarNonce(String nonce) {
+        if (conn == null) init();
+        
+        if (nonceExiste(nonce)) {
+            System.out.println("El nonce ya existe en la base de datos.");
+            return false;
+        }
+        
+        String insert = "INSERT INTO nonces(nonce) VALUES(?)";
+        
+        try (PreparedStatement ps = conn.prepareStatement(insert)) {
+            ps.setString(1, nonce);
+            ps.executeUpdate();
+            System.out.println("Nonce registrado correctamente.");
+            return true;
+        } catch (SQLException e) {
+            System.err.println("Error insertando nonce: " + e.getMessage());
+            return false;
+        }
+    }
+
+
 }
